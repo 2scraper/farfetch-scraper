@@ -62,7 +62,7 @@ from product_parser import (parse_products, SELECTORS, detect_bot_challenge,
                             describe_block, page_url,
                             count_product_links)
 from product_detail_parser import parse_product_detail
-from output_writer import (dedupe_by_sku, finish_run, stop_reason_for,
+from output_writer import (browser_gone, dedupe_by_sku, finish_run, stop_reason_for,
                            COMPLETE_STOP_REASONS, new_run_id,
                            ProductVariant, EXIT_FETCH_FAILED,
                            write_failed_attempt)
@@ -129,6 +129,10 @@ class PageOutcome:
     # returned nothing. That is not an empty category — it is this repo's
     # bug, and the two deserve opposite responses from whoever reads the run.
     parse_drift: bool = False
+    # The browser went away while this page was in hand (the remote session
+    # closed, or the local Chromium died): a transport failure, never a block
+    # or an empty category. Set together with load_failed.
+    browser_closed: bool = False
 
     @property
     def http_error(self) -> bool:
@@ -567,6 +571,28 @@ def handle_captcha_if_present(page, args, budget=None) -> None:
 
 
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch and parse one page — see _fetch_page.
+
+    A browser that goes away mid-page (the remote session closed, or the
+    local Chromium died) is a transport failure like a navigation timeout:
+    the page comes back as a failed outcome, and the pages before it keep
+    their products. Before this, Playwright's TargetClosedError escaped the
+    page loop and the run ended as a crash (exit 1) with nothing written.
+    """
+    try:
+        return _fetch_page(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — re-raised unless the browser is gone
+        if not browser_gone(e):
+            raise
+        logger.error("The browser closed while page %d was in hand (%s: %s) — "
+                     "recording it as a failed page; pages already read keep "
+                     "their products.", page_num, type(e).__name__,
+                     redact_url_credentials((str(e).splitlines() or [""])[0][:200]))
+        return PageOutcome(page_num=page_num, url=url, load_failed=True,
+                           browser_closed=True)
+
+
+def _fetch_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
     """Fetch and parse one page. Retries, rotations and debug dumps live here.
 
     Returns a PageOutcome and never raises for an EXPECTED failure — a
@@ -616,6 +642,8 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
                 load_failed = False
                 break
             except (PWTimeout, PWError) as e:
+                if browser_gone(e):
+                    raise   # no retry can reach a closed browser
                 # A dead or misconfigured proxy raises PWError
                 # (net::ERR_PROXY_CONNECTION_FAILED), not PWTimeout —
                 # catching only the latter let it escape as a traceback,
@@ -846,6 +874,12 @@ def _fetch_pages_concurrently(args, pool, specs, concurrency: int,
                         first = False
                         outcome = _fetch_one_page(session, args, session.pool,
                                                   page_num, url)
+                        if outcome.browser_closed:
+                            # This worker's browser is gone: what is still
+                            # queued is reported unattempted, not failed.
+                            with results_lock:
+                                results.append(outcome)
+                            break
                         with results_lock:
                             results.append(outcome)
                             # Written from the COLLECTING side, inside the
@@ -1070,7 +1104,8 @@ def scrape(args) -> int:
                     blocked_by=first.blocked_by,
                     http_status=first.http_status,
                     proxy_failure=first.proxy_failure,
-                    parse_drift=first.parse_drift)
+                    parse_drift=first.parse_drift,
+                    browser_closed=first.browser_closed)
                 blocked = first.blocked_by is not None
             else:
                 seen_skus.update(p.sku for p in first.products if p.sku is not None)
@@ -1129,7 +1164,8 @@ def scrape(args) -> int:
                             blocked_by=worst.blocked_by,
                             http_status=worst.http_status,
                             proxy_failure=worst.proxy_failure,
-                    parse_drift=worst.parse_drift)
+                    parse_drift=worst.parse_drift,
+                            browser_closed=worst.browser_closed)
                         blocked = any(o.blocked_by for o in rest)
                     elif exhausted:
                         stop_reason = "no_new_products"
@@ -1169,7 +1205,8 @@ def scrape(args) -> int:
                                 blocked_by=outcome.blocked_by,
                                 http_status=outcome.http_status,
                                 proxy_failure=outcome.proxy_failure,
-                    parse_drift=outcome.parse_drift)
+                    parse_drift=outcome.parse_drift,
+                                browser_closed=outcome.browser_closed)
                             blocked = outcome.blocked_by is not None
                             break
 

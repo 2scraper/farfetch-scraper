@@ -8,6 +8,7 @@ import contextlib
 import csv
 import json
 import os
+import re
 import tempfile
 import uuid
 
@@ -316,13 +317,47 @@ EXIT_DRIVER_TIMEOUT = 124
 # replaced it honest: a reason cannot be both "we finished" and "we
 # never got there".
 FETCH_FAILURE_STOP_REASONS = ("page_load_timeout", "proxy_unusable",
-                              "http_error", "proxy_auth_failed")
+                              "http_error", "proxy_auth_failed",
+                              "browser_closed")
+
+# What each engine raises once the browser behind it is gone, measured
+# 2026-11-27 by killing a local Chromium under each driver. Over CDP,
+# Playwright still reported page.is_closed() False and browser.is_connected()
+# True afterwards, so the exception is the only reliable sign. A page that is
+# merely navigating raises something else ("page is navigating", "Execution
+# context was destroyed") and stays a quiet retry.
+_BROWSER_GONE_TYPES = ("TargetClosedError", "InvalidSessionIdException",
+                       "BrowserClosed")
+_BROWSER_GONE_RE = re.compile(
+    r"Target page, context or browser has been closed"        # Playwright
+    r"|Session closed\. Most likely the page has been closed"  # pyppeteer
+    r"|Protocol error [\w.]+: Target closed"                   # pyppeteer, call in flight
+    r"|invalid session id")                                    # Selenium
+
+
+class BrowserClosed(RuntimeError):
+    """The browser went away mid-run, told by something other than the
+    exception text (pyppeteer: its CDP connection dropped)."""
+
+
+def browser_gone(exc: BaseException) -> bool:
+    """True when `exc` means the browser itself is gone, not a busy page.
+
+    A closed browser is a transport failure (`stop_reason: browser_closed`):
+    the page in hand is recorded as failed, and the products of the pages
+    before it are kept (exit 6) — or, with none yet, the run is exit 5.
+    Before this, the driver's exception escaped the page loop as a crash
+    (exit 1) and threw those products away.
+    """
+    return (type(exc).__name__ in _BROWSER_GONE_TYPES
+            or bool(_BROWSER_GONE_RE.search(str(exc))))
 
 
 def stop_reason_for(*, load_failed: bool, blocked_by: Optional[str],
                     http_status: Optional[int] = None,
                     proxy_failure: Optional[str] = None,
-                    parse_drift: bool = False) -> str:
+                    parse_drift: bool = False,
+                    browser_closed: bool = False) -> str:
     """The one place that names why a page did not yield content.
 
     Shared by the engines for the same reason finish_run() is: three copies
@@ -342,6 +377,10 @@ def stop_reason_for(*, load_failed: bool, blocked_by: Optional[str],
         return "proxy_unusable"
     if http_status is not None and http_status >= 400:
         return "http_error"
+    if browser_closed:
+        # The browser went away under the page: not a slow site, and no
+        # retry against it can help.
+        return "browser_closed"
     if load_failed:
         return "page_load_timeout"
     if parse_drift:
