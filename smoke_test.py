@@ -5594,11 +5594,11 @@ def check_a_closed_browser_keeps_the_pages_before_it(ok: bool) -> bool:
             _label = f"{_module}, browser closed on page {_die_on}"
             _b = _Browser(_closed_error(_lib), _die_on)
             _patch = {"playwright": {"sync_playwright": lambda: _StubPW(),
-                                     "_BrowserSession": lambda *a, **kw: _PWSession(_b)},
-                      "selenium": {"build_driver_with_timeout": lambda args: _SEDriver(_b)},
+                                     "_BrowserSession": lambda *a, _b=_b, **kw: _PWSession(_b)},
+                      "selenium": {"build_driver_with_timeout": lambda args, _b=_b: _SEDriver(_b)},
                       "pyppeteer": {"launch": None}}[_lib]
             if _lib == "pyppeteer":
-                async def _launch(**kw):
+                async def _launch(_b=_b, **kw):
                     return _PPBrowser(_b)
                 _patch["launch"] = _launch
             _saved = {k: getattr(_eng, k) for k in _patch}
