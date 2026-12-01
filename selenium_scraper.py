@@ -65,12 +65,12 @@ from captcha_solver import (detect_recaptcha_v3, detect_recaptcha_in_page,
 from product_parser import (parse_products, SELECTORS, detect_bot_challenge,
                             describe_block, page_url,
                             count_product_links)
-from output_writer import (dedupe_by_sku, finish_run, stop_reason_for,
+from output_writer import (browser_gone, dedupe_by_sku, finish_run, stop_reason_for,
                            EXIT_DRIVER_TIMEOUT, EXIT_FETCH_FAILED, new_run_id,
                            write_failed_attempt)
 from proxy_pool import mask as mask_proxy
 from proxy_pool import (precheck_proxy, robots_url, precheck_message,
-                        ProxyPrecheckError, PROXY_PRECHECK_STOP_REASON,
+                        redact_url_credentials, ProxyPrecheckError, PROXY_PRECHECK_STOP_REASON,
                         should_block_media, selenium_block_media)
 import env_config
 import proxy_meter
@@ -794,6 +794,7 @@ def scrape(args) -> int:
             _leave_now(EXIT_DRIVER_TIMEOUT)
         raise
     wait = WebDriverWait(driver, 20)
+    failed_pages = []
 
     try:
         url = args.url
@@ -814,7 +815,9 @@ def scrape(args) -> int:
                     wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
                     http_status = _document_status(driver)
                     break
-                except (TimeoutException, WebDriverException):
+                except (TimeoutException, WebDriverException) as e:
+                    if browser_gone(e):
+                        raise   # no retry can reach a closed browser
                     load_failed = True
                     if attempt < args.retries:
                         pause = args.retry_delay * (2 ** (attempt - 1))
@@ -932,18 +935,36 @@ def scrape(args) -> int:
                         "?page= URL convention (%s). If this repeats, the "
                         "site's markup has probably changed.", url)
                 time.sleep(args.delay)
+    except WebDriverException as e:
+        # The browser went away mid-run (the remote session closed, or the
+        # local Chrome died): a transport failure. Before this, Selenium's
+        # InvalidSessionIdException escaped as a crash (exit 1) and threw
+        # away the products of the pages before it; now they are kept.
+        if not browser_gone(e):
+            raise
+        logger.error("The browser closed while page %d was in hand (%s: %s) — "
+                     "stopping; pages already read keep their products.",
+                     page_num, type(e).__name__,
+                     redact_url_credentials((str(e).splitlines() or [""])[0][:200]))
+        stop_reason = stop_reason_for(load_failed=True, blocked_by=None,
+                                      browser_closed=True)
+        failed_pages = [page_num]
     finally:
-        if args.cdp_endpoint:
-            driver.close()  # detach this tab only, leave the remote browser running
-        else:
-            proxy_meter.current().poll_selenium(driver)  # what the last page still loaded
-            driver.quit()
+        try:
+            if args.cdp_endpoint:
+                driver.close()  # detach this tab only, leave the remote browser running
+            else:
+                proxy_meter.current().poll_selenium(driver)  # what the last page still loaded
+                driver.quit()
+        except Exception as e:  # noqa: BLE001 — teardown must not mask the reason we stopped
+            logger.debug("Ignoring error during driver teardown: %s", e)
 
     return finish_run(all_products, args.out, args.format, args.allow_empty,
                       blocked=blocked, stop_reason=stop_reason,
                       run_id=run_id, started_at=started_at,
                       webhook=args.webhook,
                       pages_requested=args.pages, pages_completed=pages_completed,
+                      pages_failed=failed_pages,
                       start_url=args.url, final_url=final_url)
 
 

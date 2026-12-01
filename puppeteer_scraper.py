@@ -35,7 +35,8 @@ from captcha_solver import (detect_recaptcha_v3, detect_recaptcha_in_page,
 from product_parser import (parse_products, SELECTORS, detect_bot_challenge,
                             describe_block, page_url,
                             count_product_links)
-from output_writer import (dedupe_by_sku, finish_run, new_run_id,
+from output_writer import (BrowserClosed, browser_gone, dedupe_by_sku,
+                           finish_run, new_run_id,
                            stop_reason_for, EXIT_FETCH_FAILED,
                            write_failed_attempt)
 from proxy_pool import mask as mask_proxy
@@ -168,6 +169,17 @@ async def handle_captcha_if_present(page, args, budget=None) -> None:
 
 
 CDP_CONNECT_TIMEOUT_S = 30
+# Reading the page is quick; past this the connection is checked for a
+# browser that went away (measured 2026-11-27: with the browser killed
+# between calls, a read could wait for good).
+READ_TIMEOUT_S = 15
+
+
+def _browser_closed(browser, exc) -> bool:
+    """Is `exc` the browser going away rather than a busy page? pyppeteer
+    also says so by dropping its CDP connection, whatever the text."""
+    conn = getattr(browser, "_connection", None)
+    return browser_gone(exc) or not getattr(conn, "_connected", True)
 
 
 async def _connect_remote(args):
@@ -302,6 +314,7 @@ async def scrape(args) -> int:
             logger.info("Captcha.setAutoSolve not available on this --cdp-endpoint (%s) — "
                         "relying on this script's own detect+solve logic instead.", e)
 
+    failed_pages = []
     try:
         url = args.url
         for page_num in range(1, args.pages + 1):
@@ -324,7 +337,9 @@ async def scrape(args) -> int:
                     http_status = resp.status if resp else None
                     load_failed = False
                     break
-                except Exception:
+                except Exception as e:  # noqa: BLE001
+                    if _browser_closed(browser, e):
+                        raise BrowserClosed("%s: %s" % (type(e).__name__, e)) from None
                     load_failed = True
                     if attempt < args.retries:
                         pause = args.retry_delay * (2 ** (attempt - 1))
@@ -353,7 +368,7 @@ async def scrape(args) -> int:
                     logger.warning("No product markers appeared within 20s — "
                                     "parsing whatever loaded (may be a bot-check/consent page).")
 
-            html = await page.content()
+            html = await asyncio.wait_for(page.content(), READ_TIMEOUT_S)
 
             vendor = detect_bot_challenge(html)
             if vendor:
@@ -447,18 +462,36 @@ async def scrape(args) -> int:
                         "?page= URL convention (%s). If this repeats, the "
                         "site's markup has probably changed.", url)
                 await asyncio.sleep(args.delay)
+    except Exception as e:  # noqa: BLE001 — re-raised unless the browser is gone
+        # The browser went away mid-run (the remote session closed, or the
+        # local Chromium died): a transport failure. Before this, pyppeteer's
+        # "Session closed" NetworkError escaped as a crash (exit 1) and threw
+        # away the products of the pages before it; now they are kept.
+        if not _browser_closed(browser, e):
+            raise
+        logger.error("The browser closed while page %d was in hand (%s: %s) — "
+                     "stopping; pages already read keep their products.",
+                     page_num, type(e).__name__,
+                     redact_url_credentials((str(e).splitlines() or [""])[0][:200]))
+        stop_reason = stop_reason_for(load_failed=True, blocked_by=None,
+                                      browser_closed=True)
+        failed_pages = [page_num]
     finally:
-        if args.cdp_endpoint:
-            await page.close()  # leave the remote browser running
-            await browser.disconnect()
-        else:
-            await browser.close()
+        try:
+            if args.cdp_endpoint:
+                await page.close()  # leave the remote browser running
+                await browser.disconnect()
+            else:
+                await browser.close()
+        except Exception as e:  # noqa: BLE001 — teardown must not mask the reason we stopped
+            logger.debug("Ignoring error during browser teardown: %s", e)
 
     return finish_run(all_products, args.out, args.format, args.allow_empty,
                       blocked=blocked, stop_reason=stop_reason,
                       run_id=run_id, started_at=started_at,
                       webhook=args.webhook,
                       pages_requested=args.pages, pages_completed=pages_completed,
+                      pages_failed=failed_pages,
                       start_url=args.url, final_url=final_url)
 
 

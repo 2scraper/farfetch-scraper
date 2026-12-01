@@ -58,6 +58,25 @@ a promise that every flag and exit code is contractually frozen.
   the budget. The engine jobs run the meter against a stub proxy in a real
   browser.
 
+### Fixed
+
+- **A browser that closes mid-run no longer crashes the run or throws away
+  its products.**
+  > Behaviour change: such a run now exits **6** (partial: the products
+  > gathered before it are written, the page it closed on is in
+  > `pages_failed`) or **5** (no product yet), with
+  > `stop_reason: browser_closed`, instead of **1** (crash).
+
+  Measured 2026-11-30 by killing a local Chromium 1.5 s after the page-1
+  navigation: Playwright's `TargetClosedError`, pyppeteer's "Session closed"
+  `NetworkError` and Selenium's "invalid session id" all escaped the page
+  loop as a crash. All three engines now stop on a closed browser with no
+  retry against it, keep what they had and name the page; a Playwright
+  `--concurrency` worker whose browser closed stops taking pages (the rest
+  are reported unattempted). pyppeteer's page read is bounded (15 s) and
+  checks the connection. A page that is only navigating is still waited out
+  as before.
+
 ### Changed
 
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.

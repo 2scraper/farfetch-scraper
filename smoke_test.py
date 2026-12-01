@@ -5423,6 +5423,252 @@ def check_proxy_traffic_savers(ok: bool) -> bool:
     return ok
 
 
+def check_a_closed_browser_keeps_the_pages_before_it(ok: bool) -> bool:
+    """A browser that goes away mid-run is a transport failure.
+
+    Measured 2026-11-27/30 by killing a local Chromium 1.5 s after a
+    navigation: Playwright's TargetClosedError, pyppeteer's "Session closed"
+    NetworkError and Selenium's InvalidSessionIdException all escaped the page
+    loop and the run ended as a crash (exit 1). Here page 1 is served and the
+    browser dies during page 2: the run must keep page 1's products and end
+    as exit 6, naming the page and the reason; dying on page 1 is exit 5."""
+    import output_writer as _ow
+    from types import SimpleNamespace as _NS
+    _gone = getattr(_ow, "browser_gone", lambda exc: False)
+    for _text in ("Page.wait_for_function: Target page, context or browser has been closed",
+                  "Protocol Error (Runtime.callFunctionOn): Session closed. Most likely "
+                  "the page has been closed.",
+                  "Protocol error Runtime.callFunctionOn: Target closed.",
+                  "Message: invalid session id: session deleted as the browser has "
+                  "closed the connection"):
+        ok &= check(f"browser_gone recognises {_text[:40]!r}", _gone(RuntimeError(_text)))
+    for _text in ("Page.content: Unable to retrieve content because the page is "
+                  "navigating and changing the content.",
+                  "Execution context was destroyed, most likely because of a navigation.",
+                  "Page.goto: net::ERR_CONNECTION_CLOSED at https://example.invalid/"):
+        ok &= check(f"browser_gone leaves {_text[:40]!r} alone",
+                    not _gone(RuntimeError(_text)))
+    try:
+        _reason = stop_reason_for(load_failed=True, blocked_by=None, browser_closed=True)
+    except TypeError as exc:
+        _reason = f"TypeError: {exc}"
+    ok &= check(f"stop_reason_for names a closed browser 'browser_closed' (got {_reason!r})",
+                _reason == "browser_closed")
+    ok &= check("and it is a fetch failure, never a complete run",
+                "browser_closed" in FETCH_FAILURE_STOP_REASONS
+                and "browser_closed" not in COMPLETE_STOP_REASONS)
+
+    _url = "https://www.farfetch.com/shopping/kids/girls-clothing-4/items.aspx"
+
+    def _closed_error(lib):
+        if lib == "playwright":
+            from playwright._impl._errors import TargetClosedError
+            return TargetClosedError()
+        if lib == "selenium":
+            from selenium.common.exceptions import InvalidSessionIdException
+            return InvalidSessionIdException(
+                "invalid session id: session deleted as the browser has closed "
+                "the connection")
+        from pyppeteer.errors import NetworkError
+        return NetworkError("Protocol Error (Runtime.callFunctionOn): Session "
+                            "closed. Most likely the page has been closed.")
+
+    class _Browser:
+        """Serves the fixture until navigation `die_on`, then every read of
+        the page raises the driver's own closed-browser error."""
+
+        def __init__(self, exc, die_on):
+            self.exc, self.die_on, self.navs, self.url = exc, die_on, 0, "about:blank"
+
+        def alive(self):
+            if self.navs >= self.die_on:
+                raise self.exc
+
+        def nav(self, url):
+            self.navs += 1
+            self.url = url
+            return _NS(status=200)
+
+        def html(self):
+            self.alive()
+            return SAMPLE_FARFETCH_JSONLD_HTML
+
+    class _PWPage:
+        def __init__(self, b):
+            self.b = b
+        url = property(lambda self: self.b.url)
+        goto = lambda self, url, **kw: self.b.nav(url)
+        content = lambda self: self.b.html()
+        wait_for_function = lambda self, *a, **kw: self.b.alive()
+        wait_for_timeout = lambda self, ms: self.b.alive()
+        evaluate = lambda self, *a, **kw: self.b.alive()
+        query_selector = lambda self, *a: self.b.alive()
+        query_selector_all = lambda self, *a: self.b.alive() or []
+        screenshot = lambda self, **kw: None
+
+    class _PWSession:
+        def __init__(self, b):
+            self.pool, self.page = None, _PWPage(b)
+        open = lambda self: self
+        relaunch = close = lambda self: None
+
+    class _StubPW:
+        __enter__ = lambda self: self
+        __exit__ = lambda self, *exc: False
+
+    class _SEDriver:
+        def __init__(self, b):
+            self.b = b
+        current_url = property(lambda self: self.b.url)
+        page_source = property(lambda self: self.b.html())
+        get = lambda self, url: self.b.nav(url)
+
+        def execute_script(self, script, *a):
+            if "readyState" in script:
+                return "complete"   # the navigation itself completes
+            self.b.alive()
+            return 200 if "responseStatus" in script else None
+
+        def find_elements(self, *a):
+            self.b.alive()
+            return [object()] * 25
+
+        def find_element(self, *a):
+            self.b.alive()
+            from selenium.common.exceptions import NoSuchElementException
+            raise NoSuchElementException("no next link")
+        save_screenshot = lambda self, *a: None
+        quit = close = lambda self: None
+
+    class _PPPage:
+        def __init__(self, b):
+            self.b = b
+        url = property(lambda self: self.b.url)
+
+        async def goto(self, url, *a):
+            return self.b.nav(url)
+
+        async def content(self):
+            return self.b.html()
+
+        async def waitForFunction(self, *a, **kw):
+            self.b.alive()
+
+        async def evaluate(self, *a, **kw):
+            self.b.alive()
+
+        async def screenshot(self, *a):
+            return None
+
+        async def setUserAgent(self, *a):
+            return None
+
+        async def close(self):
+            return None
+
+    class _PPBrowser:
+        def __init__(self, b):
+            self.page = _PPPage(b)
+            self._connection = _NS(_connected=True)
+
+        async def pages(self):
+            return [self.page]
+
+        async def version(self):
+            return "HeadlessChrome/140.0.0.0"
+
+        async def close(self):
+            return None
+
+    for _module, _lib in (("playwright_scraper", "playwright"),
+                          ("selenium_scraper", "selenium"),
+                          ("puppeteer_scraper", "pyppeteer")):
+        try:
+            _eng = __import__(_module)
+        except ImportError as exc:
+            _skips.append(f"closed-browser run checks for {_module} "
+                          f"({_lib} not installed: {exc.name})")
+            _skipped_engines.add(_lib)
+            continue
+        for _die_on, _want in ((2, EXIT_PARTIAL), (1, EXIT_FETCH_FAILED)):
+            _label = f"{_module}, browser closed on page {_die_on}"
+            _b = _Browser(_closed_error(_lib), _die_on)
+            _patch = {"playwright": {"sync_playwright": lambda: _StubPW(),
+                                     "_BrowserSession": lambda *a, _b=_b, **kw: _PWSession(_b)},
+                      "selenium": {"build_driver_with_timeout": lambda args, _b=_b: _SEDriver(_b)},
+                      "pyppeteer": {"launch": None}}[_lib]
+            if _lib == "pyppeteer":
+                async def _launch(_b=_b, **kw):
+                    return _PPBrowser(_b)
+                _patch["launch"] = _launch
+            _saved = {k: getattr(_eng, k) for k in _patch}
+            _argv = sys.argv
+            with tempfile.TemporaryDirectory() as _tmp:
+                _out = os.path.join(_tmp, "o")
+                sys.argv = [_module, "--url", _url, "--pages", "3", "--delay", "0",
+                            "--retries", "1", "--out", _out, "--format", "json"]
+                try:
+                    for k, v in _patch.items():
+                        setattr(_eng, k, v)
+                    _args = _eng.parse_args()
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()), \
+                                contextlib.redirect_stderr(io.StringIO()):
+                            _run = _eng.scrape(_args)
+                            if _lib == "pyppeteer":
+                                import asyncio
+                                _run = asyncio.run(_run)
+                            _rc = _run
+                    except Exception as exc:  # noqa: BLE001 — the defect under test
+                        _rc = f"crashed: {type(exc).__name__}"
+                finally:
+                    sys.argv = _argv
+                    for k, v in _saved.items():
+                        setattr(_eng, k, v)
+                ok &= check(f"{_label}: exit {_want} (got {_rc!r})", _rc == _want)
+                if _want == EXIT_PARTIAL:
+                    _rows = (json.load(open(_out + ".json"))
+                             if os.path.exists(_out + ".json") else [])
+                    _meta = (json.load(open(_out + ".meta.json"))
+                             if os.path.exists(_out + ".meta.json") else {})
+                    ok &= check(f"{_label}: page 1's products are written ({len(_rows)})",
+                                len(_rows) > 0)
+                    ok &= check(f"{_label}: the reason is named "
+                                f"(got {_meta.get('stop_reason')!r})",
+                                _meta.get("stop_reason") == "browser_closed")
+                    ok &= check(f"{_label}: the page it closed on is failed "
+                                f"(got {_meta.get('pages_failed')!r})",
+                                _meta.get("pages_failed") == [2])
+                else:
+                    ok &= check(f"{_label}: nothing is written",
+                                not os.path.exists(_out + ".json"))
+
+    try:
+        import playwright_scraper as _pw
+    except ImportError:
+        _pw = None   # recorded as skipped above
+    if _pw is not None:
+        # A worker whose browser closed stops taking pages: the rest of the
+        # queue is unattempted rather than failed one by one against it.
+        def _fetch(session, args, pool, page_num, url):
+            _o = _pw.PageOutcome(page_num=page_num, url=url)
+            _o.load_failed = _o.browser_closed = True
+            return _o
+        _saved = (_pw.sync_playwright, _pw._BrowserSession, _pw._fetch_one_page)
+        try:
+            _pw.sync_playwright = lambda: _StubPW()
+            _pw._BrowserSession = lambda *a, **kw: _PWSession(_Browser(None, 99))
+            _pw._fetch_one_page = _fetch
+            _got = _pw._fetch_pages_concurrently(
+                _NS(delay=0), None, [(n, f"u{n}") for n in range(2, 8)], 1)
+        finally:
+            _pw.sync_playwright, _pw._BrowserSession, _pw._fetch_one_page = _saved
+        _got = ([o.page_num for o in _got[0]], _got[1])
+        ok &= check(f"a worker whose browser closed stops: one failed page, the "
+                    f"rest unattempted (got {_got!r})", _got == ([2], [3, 4, 5, 6, 7]))
+    return ok
+
+
 def main() -> int:
     ok = True
 
@@ -5638,6 +5884,7 @@ def main() -> int:
     ok = check_audit_2026_10_14_contract_fixes(ok)
     ok = check_proxy_traffic_savers(ok)
     ok = check_proxy_traffic_meter(ok)
+    ok = check_a_closed_browser_keeps_the_pages_before_it(ok)
 
     # The report below is only worth something if it reflects what the
     # sections recorded: an engine whose driver library is absent must appear
