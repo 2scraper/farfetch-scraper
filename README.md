@@ -8,19 +8,35 @@
 [![engines](https://img.shields.io/badge/engines-Playwright%20%C2%B7%20Selenium%20%C2%B7%20Puppeteer-orange?style=flat-square)](#engines)
 [![runs without an account](https://img.shields.io/badge/runs%20without-an%20account-brightgreen?style=flat-square)](#do-you-need-a-paid-service-for-this)
 
-**Farfetch scraper** — an open-source (MIT) Python tool that reads farfetch.com category, hub, search and brand listing pages and writes products — brand, price, original price, discount and stock — to JSON or CSV, with one row per size in `--mode detail`. An ordinary local Chromium on a clean residential IP cleared Akamai Bot Manager and returned all 96 products of a category page with no key and no proxy, while a datacentre address gets Akamai's `Access Denied`. Use it for price and discount monitoring, or compare two runs with the included diff tool to see what changed or disappeared.
+**Farfetch scraper** — an open-source (MIT) Python tool that reads farfetch.com category, hub, search and brand listing pages and writes products — brand, price, original price, discount and stock — to JSON or CSV, with one row per size in `--mode detail`. On 2026-09-07 an ordinary local Chromium on a clean residential IP cleared Akamai Bot Manager and returned all 96 products of a category page with no key and no proxy; a datacentre address gets Akamai's `Access Denied` (re-checked 2026-12-11), and so did the residential proxy the weekly canary uses (2026-12-07). See [Requirements and access](#requirements-and-access). Use it for price and discount monitoring, or compare two runs with the included diff tool to see what changed or disappeared.
 
 A working scraper for **farfetch.com** listing pages — category, hub, search and
 brand. Not a client for a hosted API: the code in this repo opens the site,
 handles the page itself, and writes JSON and CSV. Run it on your own machine, on
 your own IP, and read every line of what it does.
 
-**Clone and run.** No account, no API key, no signup — a browser it launches
-itself clears Farfetch's bot management on a clean residential IP, and a
-filtered category page yields 96 products. Optional 2Captcha integrations
+**Clone and run.** No account, no API key, no signup. On 2026-09-07 a browser
+it launches itself cleared Farfetch's bot management on a clean residential
+IP, and a filtered category page yielded 96 products; no access path has been
+verified working since 2026-10-15 — see
+[Requirements and access](#requirements-and-access). Optional 2Captcha integrations
 (solving, managed browser, proxies, fingerprints — all paid, each billed
 separately) are there for when you outgrow that; see
 [do you need a paid service for this](#do-you-need-a-paid-service-for-this).
+
+## Requirements and access
+
+| | |
+|---|---|
+| Runtime | Python 3.9+; Playwright is the primary engine, Selenium or pyppeteer as alternatives, one engine per virtualenv (see [Engines](#engines)) |
+| Coverage | farfetch.com category, hub, search and brand listing pages: brand, price, original price, discount and stock per product; one row per size with `--mode detail` (Playwright only). A bare hub URL returns zero products — use a filtered category URL |
+| Required for the documented scenario | **An address Akamai serves, and a real browser.** No 2Captcha key. A clean residential connection with a local Chromium was served on 2026-09-07. Datacentre addresses are refused (HTTP 403, re-checked 2026-12-11). No access path has been verified working since 2026-10-15 |
+| Optional: residential proxies | Not verified sufficient: the 2Captcha residential exit used by the canary, with headless Chromium on a GitHub runner, got the same 403 on 2026-11-05 and 2026-12-07. Other exit countries were not tested |
+| Optional: 2Captcha Scraping Browser API | Supported via `--cdp-endpoint`, **not verified** against farfetch.com |
+| Optional: captcha solving, fingerprint | The refusal carries no challenge, so captcha solving does not get past it; fingerprints were not tested against it |
+| Measured | Served: 2026-09-07 (v0.2.0). Refusals: 2026-11-05, 2026-12-07 (canary at `2f43d63`), 2026-12-11 (`2f43d63`). See [Verification](#verification) |
+
+## Quick start
 
 ```bash
 git clone https://github.com/2scraper/farfetch-scraper && cd farfetch-scraper
@@ -61,6 +77,7 @@ category URL — see [Troubleshooting](TROUBLESHOOTING.md).
 
 ## Contents
 
+- [Requirements and access](#requirements-and-access) · [Quick start](#quick-start)
 - [What people use it for](#what-people-use-it-for)
 - [Do you need a paid service for this](#do-you-need-a-paid-service-for-this)
 - [Engines](#engines)
@@ -68,7 +85,7 @@ category URL — see [Troubleshooting](TROUBLESHOOTING.md).
 - [Flags](#flags) · [Exit codes](#exit-codes) · [Concurrency](#concurrency) · [Run metadata](#run-metadata)
 - [Product detail mode](#product-detail-mode) · [Resuming a run](#resuming-a-run-that-stopped-early)
 - [Output](#output)
-- [Diffing two runs](#diffing-two-runs)
+- [Diffing two runs](#diffing-two-runs) · [Verification](#verification)
 - [Using 2Captcha](#using-2captcha)
 - [How the parser works](#how-the-parser-works)
 - [Site-specific behaviour](#site-specific-behaviour)
@@ -100,10 +117,11 @@ emits **one row per size** — see [Product detail mode](#product-detail-mode).
 
 Straight answer, because it decides whether you should keep reading:
 
-**For one category page, once — no.** An ordinary local Chromium on a clean
-residential IP cleared Akamai Bot Manager silently and returned all 96 products,
-with no key and no proxy. That is measured, not assumed. Anyone telling you the
-first page is impassable is selling something.
+**For one category page, once — not necessarily.** On 2026-09-07 an ordinary
+local Chromium on a clean residential IP cleared Akamai Bot Manager silently
+and returned all 96 products, with no key and no proxy. That was measured, not
+assumed — but it has not been re-measured since, and no path has been verified
+working since 2026-10-15.
 
 **That answer depends on where the request comes from.** For the listing
 route (a filtered category page), the measurements so far:
@@ -113,12 +131,15 @@ route (a filtered category page), the measurements so far:
 | A clean residential connection, local Chromium, no key, no proxy | 96 products | by 2026-09-07 (v0.2.0; a German connection, so EUR prices) |
 | A datacentre address (cloud server, CI runner), no proxy | Akamai `Access Denied`, HTTP 403, ~335 bytes, exit 3 | 2026-11-05 (a Hetzner server; also the weekly canary's free job on a GitHub runner) |
 | A GitHub runner, headless Chromium, behind a US residential proxy | the same `Access Denied`, exit 3 | 2026-11-05 (one run of the canary's proxy job) |
+| A GitHub runner, headless Chromium, behind the canary's 2Captcha residential proxy | `Access Denied`, HTTP 403, 335 bytes, exit 3 | 2026-12-07 (weekly canary, `2f43d63`) |
+| A datacentre address (Hetzner), Playwright, no proxy, no `.env` | `Access Denied`, HTTP 403, 335 bytes, exit 3, nothing written | 2026-12-11 (`2f43d63`) |
+| The 2Captcha Scraping Browser API | not measured | — |
 
 The refusal carries no challenge, so captcha solving cannot get past it; only
 a different exit (or a different client on it) can. So a clean residential
 connection was enough on its own when measured, a server address is not, and
 putting one residential proxy in front of a headless runner was not enough
-either on 2026-11-05.
+either on 2026-11-05 or 2026-12-07.
 
 **The canary badge** at the top runs every Monday at 06:17 UTC and on manual
 dispatch, as two jobs. The free job runs from a GitHub runner with no proxy;
@@ -134,8 +155,8 @@ and the honest list is short.** What a paid service actually buys:
 
 | You need | Why your own setup runs out | What covers it |
 |---|---|---|
-| Many requests per hour | Behavioural scoring degrades as one address repeats. Your own IP is the one you cannot rotate. | [Proxies](#3-proxies) |
-| A specific country's prices | A fresh visit is geo-redirected on exit IP, and your address gives you exactly one market. | [Proxies](#3-proxies) or the [Scraping Browser API](#2-scraping-browser-api) `country-` segment |
+| Many requests per hour | Behavioural scoring degrades as one address repeats. Your own IP is the one you cannot rotate. | [Proxies](#3-proxies) — not verified here: the residential exit tested was refused (2026-12-07) |
+| A specific country's prices | A fresh visit is geo-redirected on exit IP, and your address gives you exactly one market. | [Proxies](#3-proxies) or the [Scraping Browser API](#2-scraping-browser-api) `country-` segment — neither verified against farfetch.com |
 | A challenge that does not clear | A real browser usually clears it; when it does not, something has to answer. | [Captcha solving](#1-captcha-solving), or the browser solving it in-session |
 | No browser infrastructure to run | Managing Chromium, versions and concurrency is its own job. | [Scraping Browser API](#2-scraping-browser-api) |
 | Consistent device identity | A default automation fingerprint is uniform and therefore distinctive. | [Fingerprints](#4-fingerprints) |
@@ -668,6 +689,22 @@ only alert on a real diff:
 
 ---
 
+## Verification
+
+No served run has been recorded since 2026-10-15; the checks below are what
+was actually run.
+
+| Date, commit | Check | Conditions | Result |
+|---|---|---|---|
+| 2026-12-11, `2f43d63` | Quick start command, `--pages 1`, girls-clothing category | Playwright, a Hetzner datacentre address, no proxy, no `.env` | Akamai `Access Denied`, HTTP 403, 335 bytes, exit 3, nothing written |
+| 2026-12-11, `2f43d63` | Offline suite | `python3 smoke_test.py` | passed |
+| 2026-12-07, `2f43d63` | [Canary](https://github.com/2scraper/farfetch-scraper/actions/workflows/canary.yml), both jobs | a GitHub runner, headless Chromium | free job: the expected datacentre refusal (green). Proxy job through `FARFETCH_PROXY` (a 2Captcha residential exit): `Access Denied`, HTTP 403, 335 bytes, exit 3 (red) |
+| 2026-10-16 to 2026-12-07 | Canary | as above | every run failed; last green 2026-10-15. Causes of runs before 2026-12-07 were not re-examined here |
+| 2026-09-07, v0.2.0 | One category page | local Chromium, a clean German residential connection, no proxy | 96 products |
+| — | 2Captcha Scraping Browser API | — | not measured |
+
+---
+
 ## Using 2Captcha
 
 Four products, each optional and independently useful.
@@ -1030,9 +1067,9 @@ IP would have returned zero products with nothing obviously wrong.
 
 **Bot management.** Category pages sit behind Akamai Bot Manager (`_abck`,
 `bm_sz`). A real browser clears it silently — including an ordinary local
-Chromium on a clean residential IP. That is worth knowing before reaching for
-anything heavier: what a managed browser and proxies buy you is running at volume
-from many addresses without burning your own, not access to the first page.
+Chromium on a clean residential IP (2026-09-07). It did not clear for headless
+Chromium on a datacentre address (2026-12-11) or behind the canary's residential
+proxy (2026-11-05, 2026-12-07), and the refusal carries no challenge to solve.
 
 **Pagination is not in the markup you would expect.** Measured 2026-09-07: the
 page serves **no anchor** matching `a[data-testid='pagination-next']`,
