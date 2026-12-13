@@ -8,6 +8,11 @@ a promise that every flag and exit code is contractually frozen.
 
 ## [Unreleased]
 
+- README: new "Requirements and access" and "Verification" sections with dated
+  measurements (a datacentre refusal on 2026-12-11, the canary's residential
+  proxy refused on 2026-12-07, no path verified working since 2026-10-15); the
+  residential-IP success is now dated 2026-09-07 rather than stated as current.
+
 > **Behaviour changes.** (1) Behind `--proxy` / `--proxy-file`, every browser
 > engine now sends one `HEAD https://www.farfetch.com/robots.txt` through the
 > proxy before starting a browser. A gateway `407` or `402` ends the run with
